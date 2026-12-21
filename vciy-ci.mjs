@@ -99,6 +99,7 @@ export function parseArgs(argv) {
       case "--version": o.version = true; break;
       default:
         if (!a.startsWith("-") && !o.command) o.command = a;
+        else if (!a.startsWith("-") && o.command === "scan") o.lockfiles.push(a);
         else throw new Error(`unknown option ${argv[i]}`);
     }
   }
