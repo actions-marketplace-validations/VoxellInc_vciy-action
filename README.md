@@ -175,3 +175,10 @@ codex mcp add vciy --url https://app.vciy.com/api/v1/mcp
 ## Citation & License
 
 Cite via [`CITATION.cff`](https://github.com/VoxellInc/vciy-action/blob/main/CITATION.cff). Apache-2.0 License. Copyright (c) 2026 Voxell, Inc.
+
+## Auto-RAG Corpus & `.trivyignore.yaml` Action Inputs
+
+- `corpus`: Optional repository docs/runbooks path (`./docs`) to stage a free 72-hour Preon Auto-RAG + Contradiction X-Ray preview or append idempotently with `corpus-key`.
+- `corpus-key`: `$49` 12-month Auto-RAG corpus token (`vciy_rag_...`) for idempotent CI appends.
+- `emit-trivyignore`: Optional path (`.trivyignore.yaml`) to write dated, fail-closed `not-affected` rules (never suppresses active KEV findings).
+- `fail-on`: Comma-separated gate (`kev,contradiction`).
