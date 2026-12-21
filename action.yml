@@ -87,7 +87,23 @@ inputs:
     required: false
     default: ''
   otel-endpoint:
-    description: 'Your OTLP/HTTP collector. Sends vciy.cves.suppressed and vciy.premise.broken. Headers come from OTEL_EXPORTER_OTLP_HEADERS.'
+    description: 'Your OTLP/HTTP collector. Sends vciy.cves.suppressed, vciy.premise.broken, and vciy.autorag.contradictions. Headers come from OTEL_EXPORTER_OTLP_HEADERS.'
+    required: false
+    default: ''
+  corpus-paths:
+    description: 'Optional docs/policy paths or directories for 72h Ephemeral Auto-RAG preview (keyless) or idempotent durable --append (with vciy-corpus-key).'
+    required: false
+    default: ''
+  vciy-corpus-key:
+    description: 'Optional durable Auto-RAG corpus key (vciy_ck_...) for idempotent CI --append.'
+    required: false
+    default: ''
+  emit-trivyignore:
+    description: 'Optional file path to write fail-closed .trivyignore.yaml with canonical https://vciy.com/cve/... receipt links during lockfile checks.'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Optional comma-separated gates for lockfile/Auto-RAG runs (e.g. kev_conflict,contradiction).'
     required: false
     default: ''
 
@@ -140,6 +156,18 @@ outputs:
   rows-url:
     description: 'Lockfile check: the page listing every finding'
     value: ${{ steps.audit.outputs.rows_url }}
+  autorag-preview-url:
+    description: 'Auto-RAG 72h preview or durable corpus URL when corpus-paths is provided'
+    value: ${{ steps.audit.outputs.autorag_preview_url }}
+  suppressed-count:
+    description: 'Count of findings deterministically cleared outside published affected ranges'
+    value: ${{ steps.audit.outputs.suppressed_count }}
+  kev-conflicts:
+    description: 'Count of active CISA KEV findings or VEX premise conflicts'
+    value: ${{ steps.audit.outputs.kev_conflicts }}
+  contradictions:
+    description: 'Count of Auto-RAG policy or runtime contradictions detected'
+    value: ${{ steps.audit.outputs.contradictions }}
 
 runs:
   using: 'composite'
@@ -169,6 +197,10 @@ runs:
         INPUT_LOCKFILE: ${{ inputs.lockfile }}
         INPUT_VCIY_TOKEN: ${{ inputs.vciy-token }}
         INPUT_OTEL_ENDPOINT: ${{ inputs.otel-endpoint }}
+        INPUT_CORPUS_PATHS: ${{ inputs.corpus-paths }}
+        INPUT_CORPUS_KEY: ${{ inputs.vciy-corpus-key }}
+        INPUT_EMIT_TRIVYIGNORE: ${{ inputs.emit-trivyignore }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -209,13 +241,17 @@ runs:
         REPORT_FILE="$(mktemp)"
 
         LOCK_MODE="false"
-        if [[ -n "${INPUT_LOCKFILE}" || -n "${INPUT_VCIY_TOKEN}" || -n "${INPUT_OTEL_ENDPOINT}" ]]; then
+        if [[ -n "${INPUT_LOCKFILE}" || -n "${INPUT_VCIY_TOKEN}" || -n "${INPUT_OTEL_ENDPOINT}" || -n "${INPUT_CORPUS_PATHS}" || -n "${INPUT_EMIT_TRIVYIGNORE}" ]]; then
           LOCK_MODE="true"
         fi
         if [[ -n "${INPUT_VCIY_TOKEN}" ]]; then
           echo "::add-mask::${INPUT_VCIY_TOKEN}"
         fi
+        if [[ -n "${INPUT_CORPUS_KEY}" ]]; then
+          echo "::add-mask::${INPUT_CORPUS_KEY}"
+        fi
         FINDINGS="" OUTSIDE_RANGE="" UNPLACED="" INSIDE_RANGE="" PREMISE_BROKEN="" ROWS_URL=""
+        AUTORAG_PREVIEW_URL="" CONTRADICTIONS="0"
 
         if [[ "${LOCK_MODE}" != "true" && -z "${INPUT_SCAN_FILE}" && -z "${INPUT_VEX_FILE}" && -z "${INPUT_CVES}" && -z "${INPUT_PATCH_TARGET}" ]]; then
           echo "::error::Provide at least one of 'lockfile', 'scan-file', 'vex-file', 'patch-target', or 'cves' to VoxellInc/vciy-action."
@@ -239,8 +275,21 @@ runs:
           fi
           LOCK_JSON="$(mktemp)"
           LOCK_OUT="$(mktemp)"
-          LOCK_ARGS=(scan --endpoint "${BASE}" --output "${LOCK_JSON}"
+          LOCK_ARGS=(scan --endpoint "${BASE}" --output "${LOCK_JSON}" --no-step-summary
             --lockfile "${INPUT_LOCKFILE}" --vex "${INPUT_VEX_FILE}" --otel-endpoint "${INPUT_OTEL_ENDPOINT}")
+          if [[ -n "${INPUT_CORPUS_PATHS}" ]]; then
+            LOCK_ARGS+=(--corpus "${INPUT_CORPUS_PATHS}")
+          fi
+          if [[ -n "${INPUT_CORPUS_KEY}" ]]; then
+            LOCK_ARGS+=(--corpus-key "${INPUT_CORPUS_KEY}")
+          fi
+          if [[ -n "${INPUT_EMIT_TRIVYIGNORE}" ]]; then
+            LOCK_ARGS+=(--emit-trivyignore "${INPUT_EMIT_TRIVYIGNORE}")
+            TRIVYIGNORE_PATH="${INPUT_EMIT_TRIVYIGNORE}"
+          fi
+          if [[ -n "${INPUT_FAIL_ON}" ]]; then
+            LOCK_ARGS+=(--fail-on "${INPUT_FAIL_ON}")
+          fi
           if [[ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}${OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:-}" ]]; then
             LOCK_ARGS+=(--otel)
           fi
@@ -276,6 +325,8 @@ runs:
             TOTAL_FINDINGS="${FINDINGS}"
             CLEARED_BY_VERSION="${OUTSIDE_RANGE}"
             CLAIM_URL="$(jq -r '.claim.url // empty' "${LOCK_JSON}")"
+            AUTORAG_PREVIEW_URL="$(jq -r '.autorag.preview_url // empty' "${LOCK_JSON}")"
+            CONTRADICTIONS="$(jq -r '(.autorag.contradictions // []) | length' "${LOCK_JSON}")"
             if [[ "${LOCK_KEV}" =~ ^[0-9]+$ ]]; then
               ACT_NOW_KEV="${LOCK_KEV}"
             fi
@@ -569,6 +620,10 @@ runs:
           echo "inside_range=${INSIDE_RANGE}"
           echo "premise_broken=${PREMISE_BROKEN}"
           echo "rows_url=${ROWS_URL}"
+          echo "autorag_preview_url=${AUTORAG_PREVIEW_URL}"
+          echo "suppressed_count=${CLEARED_BY_VERSION}"
+          echo "kev_conflicts=${ACT_NOW_KEV}"
+          echo "contradictions=${CONTRADICTIONS}"
           echo "summary_text<<VCIY_EOF"
           echo "${SUMMARY_ACC}"
           echo "VCIY_EOF"

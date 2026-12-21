@@ -11,12 +11,12 @@
 // The same file runs inside the GitHub Action (ops/github-action/vciy-ci.mjs).
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 const DEFAULT_ENDPOINT = "https://app.vciy.com";
 const LOCKFILES = new Set([
   "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
@@ -27,6 +27,10 @@ const SKIP_DIRS = new Set([".git", "node_modules", "vendor", "target", "dist", "
 const MAX_FILES = 20;
 const MAX_VEX = 10;
 const MAX_BYTES = 7 * 1024 * 1024;
+const CORPUS_EXTS = new Set([".md", ".mdx", ".txt", ".rst", ".yaml", ".yml", ".json", ".tf"]);
+const MAX_CORPUS_FILES = 40;
+const MAX_CORPUS_FILE_BYTES = 256 * 1024;
+const MAX_CORPUS_TOTAL_BYTES = 4 * 1024 * 1024;
 
 const USAGE = `vciy scan [options]
 
@@ -36,10 +40,15 @@ const USAGE = `vciy scan [options]
   --lockfile <path>       a lockfile or a directory to search (repeatable; default: this directory)
   --vex <path>            a CycloneDX, OpenVEX or CSAF file (repeatable; default: .vciy/, openvex.json,
                           vex.json, *.openvex.json, *.vex.json here and in security/)
+  --corpus <path>         docs/policy directory or file for 72h Ephemeral Auto-RAG or durable --append
+                          when VCIY_CORPUS_KEY is set (repeatable)
+  --corpus-key <key>      durable corpus key (default: VCIY_CORPUS_KEY)
+  --emit-trivyignore <f>  write fail-closed .trivyignore.yaml with canonical vciy.com/cve/... receipts
   --repo <name>           repository name (default: GITHUB_REPOSITORY, the git remote, the directory)
   --token <token>         a vciy CI token (default: VCIY_TOKEN; without one, a token is requested)
   --fail-on-kev           exit 1 when a finding inside a range, or a not-affected VEX statement,
                           is on CISA's Known Exploited list
+  --fail-on <gates>       comma-separated gates: kev_conflict, contradiction
   --output <file>         write the answer as JSON
   --no-report             do not tell vciy that your collector accepted the metrics
   --endpoint <url>        vciy (default: VCIY_API_URL, then ${DEFAULT_ENDPOINT})
@@ -52,7 +61,7 @@ Exit status: 0 checked, 1 --fail-on-kev found something (or could not read CISA'
 `;
 
 export function parseArgs(argv) {
-  const o = { command: "", lockfiles: [], vex: [], otel: false, report: true };
+  const o = { command: "", lockfiles: [], vex: [], corpus: [], failOn: [], otel: false, report: true, noStepSummary: false };
   const take = (i, flag) => {
     if (i + 1 >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i + 1];
@@ -75,11 +84,16 @@ export function parseArgs(argv) {
       case "--otel-endpoint": { const v = value(); if (v) { o.otelEndpoint = v; o.otel = true; } break; }
       case "--lockfile": { const v = value(); if (v) o.lockfiles.push(v); break; }
       case "--vex": { const v = value(); if (v) o.vex.push(v); break; }
+      case "--corpus": { const v = value(); if (v) o.corpus.push(v); break; }
+      case "--corpus-key": o.corpusKey = value(); break;
+      case "--emit-trivyignore": o.emitTrivyignore = value(); break;
       case "--repo": o.repo = value(); break;
       case "--token": o.token = value(); break;
       case "--endpoint": o.endpoint = value(); break;
       case "--output": o.output = value(); break;
       case "--fail-on-kev": o.failOnKev = inline === null ? true : inline === "true"; break;
+      case "--fail-on": { const v = value(); if (v) o.failOn.push(...v.split(/[\n,]+/).map((s) => s.trim().toLowerCase()).filter(Boolean)); break; }
+      case "--no-step-summary": o.noStepSummary = true; break;
       case "--no-report": o.report = false; break;
       case "--help": case "-h": o.help = true; break;
       case "--version": o.version = true; break;
@@ -177,6 +191,48 @@ export function findVex(cwd, given) {
     }
   }
   return out;
+}
+
+function walkCorpus(dir, depth, out) {
+  if (depth > 4 || out.length >= MAX_CORPUS_FILES * 2) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (e.isSymbolicLink()) continue;
+    const full = join(dir, e.name);
+    if (e.isDirectory()) {
+      if (!SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) walkCorpus(full, depth + 1, out);
+    } else if (e.isFile() && !e.name.startsWith(".") && !LOCKFILES.has(e.name) && CORPUS_EXTS.has(extname(e.name).toLowerCase())) {
+      try {
+        if (statSync(full).size <= MAX_CORPUS_FILE_BYTES) out.push(full);
+      } catch {}
+    }
+  }
+}
+
+export function findCorpusDocs(cwd, given) {
+  const paths = [];
+  for (const g of given.flatMap((s) => s.split(/[\n,]+/)).map((s) => s.trim()).filter(Boolean)) {
+    const p = named(cwd, g);
+    const st = statSync(p);
+    if (st.isDirectory()) walkCorpus(p, 0, paths);
+    else if (st.isFile() && st.size <= MAX_CORPUS_FILE_BYTES) paths.push(p);
+  }
+  const unique = [...new Set(paths)].slice(0, MAX_CORPUS_FILES);
+  const docs = [];
+  let total = 0;
+  for (const p of unique) {
+    const content = stripCredentials(readFileSync(p, "utf8"));
+    const bytes = Buffer.byteLength(content);
+    if (total + bytes > MAX_CORPUS_TOTAL_BYTES) break;
+    total += bytes;
+    docs.push({ path: relative(cwd, p) || basename(p), content });
+  }
+  return docs;
 }
 
 function git(cwd, args) {
@@ -297,8 +353,8 @@ export async function exportMetrics(body, target, env, warn) {
   if (rejected > 0) throw new Error(`the collector rejected ${rejected} data points${why ? `: ${why}` : ""}`);
 }
 
-async function postJSON(url, body, token, timeout = 15000) {
-  const headers = { "Content-Type": "application/json", "User-Agent": `vciy-cli/${VERSION}` };
+async function postJSON(url, body, token, timeout = 15000, extraHeaders = {}) {
+  const headers = { "Content-Type": "application/json", "User-Agent": `vciy-cli/${VERSION}`, ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(url, { method: "POST", headers, body: body === null ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(timeout) });
   const text = await res.text();
@@ -402,7 +458,37 @@ export async function scan(o, { cwd = process.cwd(), env = process.env, out = co
   }
 
   const body = { repo, files: lock, vex };
-  if (o.otel) body.pipeline = pipeline(cwd, env);
+  const pipe = pipeline(cwd, env);
+  if (o.otel) body.pipeline = pipe;
+
+  let autoragResult = null;
+  if (o.corpus && o.corpus.length > 0) {
+    const corpusDocs = findCorpusDocs(cwd, o.corpus);
+    const rawKey = o.corpusKey || env.VCIY_CORPUS_KEY || "";
+    const envKey = env.VCIY_KEY || env.VCIY_API_KEY || "";
+    const corpusKey = rawKey || (envKey.startsWith("vciy_ck_") ? envKey : "");
+    const bearerKey = !corpusKey && envKey ? envKey : "";
+    const extraHdrs = corpusKey ? { "X-VCIY-Corpus-Key": corpusKey } : {};
+    const autoBody = {
+      repo,
+      commit_sha: pipe.sha,
+      mode: corpusKey ? "append" : "",
+      docs: corpusDocs.map((d) => ({ path: d.path, text: d.content })),
+      files: lock,
+    };
+    try {
+      const ar = await postJSON(`${endpoint}/api/v1/vdr/auto-corpus`, autoBody, bearerKey, 20000, extraHdrs);
+      if (ar.status === 200 && ar.json) {
+        autoragResult = ar.json;
+        body.contradictions = Array.isArray(autoragResult.contradictions) ? autoragResult.contradictions.length : 0;
+      } else {
+        warn(`auto-corpus ingest answered ${ar.status}: ${ar.json?.error || ar.json?.message || "skipped"}`);
+      }
+    } catch (e) {
+      warn(`auto-corpus ingest did not complete: ${e.cause?.code || e.message}`);
+    }
+  }
+
   let res;
   try {
     res = await postJSON(`${endpoint}/api/v1/ci/evaluate`, body, token);
@@ -428,8 +514,40 @@ export async function scan(o, { cwd = process.cwd(), env = process.env, out = co
     return res.status === 429 || res.status >= 500 ? 3 : 2;
   }
   const answer = res.json;
-  const failures = failuresOf(answer);
-  out(report(answer, o.failOnKev ? failures : []));
+  if (autoragResult) answer.autorag = autoragResult;
+  const gateKev = Boolean(o.failOnKev || o.failOn.includes("kev") || o.failOn.includes("kev_conflict"));
+  const gateContradiction = Boolean(o.failOn.includes("contradiction") || o.failOn.includes("contradictions"));
+  const failures = [];
+  if (gateKev) failures.push(...failuresOf(answer));
+  if (gateContradiction) {
+    const cCount = Array.isArray(autoragResult?.contradictions) ? autoragResult.contradictions.length : Number(answer.contradictions || 0);
+    if (cCount > 0) failures.push(`${cCount} ${plural(cCount, "contradiction", "contradictions")} detected by Auto-RAG X-Ray`);
+  }
+  out(report(answer, failures));
+  if (autoragResult) {
+    const cLen = Array.isArray(autoragResult.contradictions) ? autoragResult.contradictions.length : 0;
+    if (autoragResult.upgrade_required) {
+      out(`autorag: free 72h preview expired; keep durable corpus ($49): ${clean(autoragResult.keep_corpus_url || "")}`);
+    } else if (autoragResult.status === "durable") {
+      out(`autorag: durable corpus ${clean(autoragResult.corpus_id || "")} (${autoragResult.passage_count || 0} passages, ${cLen} ${plural(cLen, "contradiction", "contradictions")}${autoragResult.idempotent_replay ? ", idempotent replay" : ""})`);
+    } else {
+      out(`autorag: 72h preview ${clean(autoragResult.preview_url || "")} (${autoragResult.passage_count || 0} passages, ${cLen} ${plural(cLen, "contradiction", "contradictions")})`);
+    }
+  }
+  if (o.emitTrivyignore) {
+    const tiPath = resolve(cwd, o.emitTrivyignore);
+    mkdirSync(dirname(tiPath), { recursive: true });
+    writeFileSync(tiPath, answer.trivyignore_yaml || "# Generated by vciy\nvulnerabilities:\n");
+    out(`wrote trivyignore: ${clean(o.emitTrivyignore)}`);
+  }
+  if (env.GITHUB_ACTIONS === "true" && env.GITHUB_STEP_SUMMARY && !o.noStepSummary && answer.github_step_summary_markdown) {
+    try {
+      const md = answer.github_step_summary_markdown;
+      appendFileSync(env.GITHUB_STEP_SUMMARY, md.endsWith("\n") ? md : md + "\n");
+    } catch (e) {
+      warn(`could not append GITHUB_STEP_SUMMARY: ${e.message}`);
+    }
+  }
   out(`checked in ${((Date.now() - started) / 1000).toFixed(2)} s`);
 
   if (o.otel && answer.otlp) {
@@ -447,7 +565,7 @@ export async function scan(o, { cwd = process.cwd(), env = process.env, out = co
     }
   }
   if (o.output) writeFileSync(resolve(cwd, o.output), JSON.stringify(answer, null, 2));
-  return o.failOnKev && failures.length ? 1 : 0;
+  return failures.length ? 1 : 0;
 }
 
 export async function main(argv) {
